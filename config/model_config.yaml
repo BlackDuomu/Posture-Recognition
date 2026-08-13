@@ -1,0 +1,38 @@
+# 模型架构配置
+model:
+  embed_dim: 128
+  num_heads: 4
+  num_layers: 2
+  fusion_layers: 1
+  dropout: 0.3
+  modality_dropout: 0.2
+  share_pose_encoder: false
+
+# 分类头配置
+hierarchical: true
+num_major_classes: 3
+num_action_classes: 3
+num_quality_classes: 7
+
+# 类别标签映射
+labels:
+  major:
+    0: "正手"
+    1: "反手"
+    2: "发球"
+  action:
+    0: "正手上旋球"
+    1: "反手抽球"
+    2: "平击or侧旋发球"
+  quality:
+    0: "标准动作"
+    1: "引拍过晚"
+    2: "纯手臂发力"
+    3: "击球点过近"
+    4: "击球点过远"
+    5: "发球错误-托盘式"
+    6: "发球错误-抛球过低"
+  
+  # 训练数据覆盖情况（需补充的类别）
+  trained_quality_classes: [0, 3, 6]
+  missing_quality_classes: [1, 2, 4, 5]

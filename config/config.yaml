@@ -1,0 +1,20 @@
+# 通用配置
+project_name: Posture-Recognition
+device: auto  # auto, cuda, cpu
+
+# 路径配置
+paths:
+  checkpoint_dir: checkpoints
+  dataset: data_utils/tennis_dataset_v1.pkl
+  inference_output: inference/inference_output
+
+# 推理阈值配置
+inference:
+  conf_threshold_major: 0.50
+  conf_threshold_action: 0.50
+  conf_threshold_quality: 0.35
+  temperature: 1.0
+  # 元数据默认值
+  hand: 0        # 0=右撇子, 1=左撇子
+  backhand: 0    # 0=双手反手, 1=单手反手
+  ntrp: 3.0      # NTRP水平 1.0-7.0

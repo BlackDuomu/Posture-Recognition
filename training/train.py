@@ -1,4 +1,5 @@
 import argparse
+import copy
 import os
 import sys
 
@@ -29,7 +30,7 @@ def move_batch_to_device(batch, device):
     }
 
 
-def run_epoch(model, loader, criterion, optimizer, device):
+def run_epoch(model, loader, criterion, optimizer, device, loss_weights, grad_clip=0.0):
     model.train()
     total_loss = 0.0
     total_correct = 0
@@ -40,18 +41,20 @@ def run_epoch(model, loader, criterion, optimizer, device):
     total_quality = 0
     total = 0
 
+    w_major, w_action, w_quality = loss_weights
+
     for batch in loader:
         batch = move_batch_to_device(batch, device)
         optimizer.zero_grad()
         outputs = model(batch)
 
         if isinstance(outputs, dict):
-            loss_major = criterion(outputs['major'], batch['major_label'])
-            loss_action = criterion(outputs['action'], batch['action_label'])
-            loss_quality = criterion(outputs['quality'], batch['quality_label'])
+            loss_major = criterion['major'](outputs['major'], batch['major_label'])
+            loss_action = criterion['action'](outputs['action'], batch['action_label'])
+            loss_quality = criterion['quality'](outputs['quality'], batch['quality_label'])
 
-            # 采用精调的 0.1 / 0.1 / 0.8 级联权重
-            loss = 0.3 * loss_major + 0.3 * loss_action + 0.4 * loss_quality
+            # 统一损失权重（训练与评估保持一致）
+            loss = w_major * loss_major + w_action * loss_action + w_quality * loss_quality
 
             pred_major = outputs['major'].argmax(dim=1)
             pred_action = outputs['action'].argmax(dim=1)
@@ -69,10 +72,13 @@ def run_epoch(model, loader, criterion, optimizer, device):
             total_quality += (pred_quality == batch['quality_label']).sum().item()
         else:
             labels = batch['label']
-            loss = criterion(outputs, labels)
+            crit = criterion if not isinstance(criterion, dict) else criterion['major']
+            loss = crit(outputs, labels)
             total_correct += (outputs.argmax(dim=1) == labels).sum().item()
 
         loss.backward()
+        if grad_clip > 0:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=grad_clip)
         optimizer.step()
         total_loss += loss.item() * batch['label'].size(0)
         total += batch['label'].size(0)
@@ -89,7 +95,7 @@ def run_epoch(model, loader, criterion, optimizer, device):
 
 
 @torch.no_grad()
-def evaluate(model, loader, criterion, device):
+def evaluate(model, loader, criterion, device, loss_weights):
     if loader is None:
         return None
     model.eval()
@@ -102,17 +108,19 @@ def evaluate(model, loader, criterion, device):
     total_quality = 0
     total = 0
 
+    w_major, w_action, w_quality = loss_weights
+
     for batch in loader:
         batch = move_batch_to_device(batch, device)
         outputs = model(batch)
 
         if isinstance(outputs, dict):
-            loss_major = criterion(outputs['major'], batch['major_label'])
-            loss_action = criterion(outputs['action'], batch['action_label'])
-            loss_quality = criterion(outputs['quality'], batch['quality_label'])
+            loss_major = criterion['major'](outputs['major'], batch['major_label'])
+            loss_action = criterion['action'](outputs['action'], batch['action_label'])
+            loss_quality = criterion['quality'](outputs['quality'], batch['quality_label'])
 
-            # 采用精调的 0.1 / 0.1 / 0.8 级联权重
-            loss = 0.1 * loss_major + 0.1 * loss_action + 0.8 * loss_quality
+            # 统一损失权重（训练与评估保持一致）
+            loss = w_major * loss_major + w_action * loss_action + w_quality * loss_quality
 
             pred_major = outputs['major'].argmax(dim=1)
             pred_action = outputs['action'].argmax(dim=1)
@@ -129,7 +137,8 @@ def evaluate(model, loader, criterion, device):
             total_quality += (pred_quality == batch['quality_label']).sum().item()
         else:
             labels = batch['label']
-            loss = criterion(outputs, labels)
+            crit = criterion if not isinstance(criterion, dict) else criterion['major']
+            loss = crit(outputs, labels)
             total_correct += (outputs.argmax(dim=1) == labels).sum().item()
 
         total_loss += loss.item() * batch['label'].size(0)
@@ -155,6 +164,20 @@ def main():
     parser.add_argument('--label-key', default='class_id')
     parser.add_argument('--hierarchical', action='store_true', default=True, help="Use Hierarchical MTL architecture")
     parser.add_argument('--smoke-test', action='store_true')
+
+    # 损失权重（训练与评估保持一致）
+    parser.add_argument('--loss-weight-major', type=float, default=0.3)
+    parser.add_argument('--loss-weight-action', type=float, default=0.3)
+    parser.add_argument('--loss-weight-quality', type=float, default=0.4)
+
+    # 正则化
+    parser.add_argument('--dropout', type=float, default=0.3, help='Dropout rate (increased from 0.2)')
+    parser.add_argument('--weight-decay', type=float, default=5e-2, help='Weight decay (increased from 1e-2)')
+    parser.add_argument('--grad-clip', type=float, default=1.0, help='Gradient clipping max norm')
+
+    # 早停
+    parser.add_argument('--patience', type=int, default=15, help='Early stopping patience (epochs without val_loss improvement)')
+
     args = parser.parse_args()
 
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
@@ -173,6 +196,21 @@ def main():
     num_action_classes = int(max([s.get('action_label', 0) for s in base_dataset.samples])) + 1
     num_quality_classes = int(max([s.get('quality_label', s.get('label', 0)) for s in base_dataset.samples])) + 1
 
+    # 检测训练数据覆盖的纠错类别
+    trained_quality_classes = set()
+    for s in base_dataset.samples:
+        ql = s.get('quality_label', s.get('label', 0))
+        trained_quality_classes.add(int(ql))
+
+    # 构建类别权重：有数据的类别=1.0，无数据的类别=0.0
+    quality_weights = torch.ones(num_quality_classes)
+    for i in range(num_quality_classes):
+        if i not in trained_quality_classes:
+            quality_weights[i] = 0.0
+            print(f"  ⚠️ 纠错类别 {i} 无训练数据，权重设为0")
+
+    print(f"训练覆盖的纠错类别: {sorted(trained_quality_classes)}")
+
     print(f"=== [训练配置初始化] ===")
     print(f"模式: {'分层多任务(Hierarchical)' if args.hierarchical else '经典单分类(Flat)'}")
     print(f"大类数: {num_major_classes} | 小类数: {num_action_classes} | 纠错类数: {num_quality_classes}")
@@ -183,12 +221,21 @@ def main():
         hierarchical=args.hierarchical,
         num_major_classes=num_major_classes,
         num_action_classes=num_action_classes,
-        num_quality_classes=num_quality_classes
+        num_quality_classes=num_quality_classes,
+        dropout=args.dropout,          # 正则化：增加 dropout
+        modality_dropout=0.3,          # 模态 dropout（提高以强化 pose 通路）
     ).to(device)
 
-    criterion = nn.CrossEntropyLoss(label_smoothing=0.1)
-    optimizer = optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-2)
+    # 各头使用独立的损失函数（quality 头加入类别权重以屏蔽无数据类别）
+    criterion = {
+        'major': nn.CrossEntropyLoss(label_smoothing=0.1),
+        'action': nn.CrossEntropyLoss(label_smoothing=0.1),
+        'quality': nn.CrossEntropyLoss(weight=quality_weights.to(device), label_smoothing=0.1),
+    }
+    optimizer = optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=1e-5)
+
+    loss_weights = (args.loss_weight_major, args.loss_weight_action, args.loss_weight_quality)
 
     if args.smoke_test:
         model.train()
@@ -196,9 +243,10 @@ def main():
         optimizer.zero_grad()
         outputs = model(batch)
         if isinstance(outputs, dict):
-            loss = criterion(outputs['quality'], batch['quality_label'])
+            loss = criterion['quality'](outputs['quality'], batch['quality_label'])
         else:
-            loss = criterion(outputs, batch['label'])
+            crit = criterion if not isinstance(criterion, dict) else criterion['major']
+            loss = crit(outputs, batch['label'])
         loss.backward()
         optimizer.step()
         print(f"Smoke test OK | Loss: {loss.item():.4f}")
@@ -211,10 +259,16 @@ def main():
         'val_loss': [],
         'val_acc': []
     }
+    best_val_loss = float('inf')
+    best_val_acc = 0.0
+    patience_counter = 0
+    best_model_state = None
+
     for epoch in range(1, args.epochs + 1):
         # 调用新版函数，返回指标字典
-        train_metrics = run_epoch(model, train_loader, criterion, optimizer, device)
-        val_metrics = evaluate(model, val_loader, criterion, device)
+        train_metrics = run_epoch(model, train_loader, criterion, optimizer, device,
+                                  loss_weights, grad_clip=args.grad_clip)
+        val_metrics = evaluate(model, val_loader, criterion, device, loss_weights)
 
         # 记录画图和 CSV 历史（兼容老格式，使用主严格准确率）
         history['epoch'].append(epoch)
@@ -243,8 +297,27 @@ def main():
         else:
             print(f"{epoch_str}\n  {train_str}\n" + "-" * 80)
 
+        # 早停：基于验证集准确率（越高越好）
+        if val_metrics is not None:
+            current_val_acc = val_metrics['strict_acc']
+            if current_val_acc > best_val_acc:
+                best_val_acc = current_val_acc
+                best_val_loss = val_metrics['loss']
+                patience_counter = 0
+                best_model_state = copy.deepcopy(model.state_dict())
+            else:
+                patience_counter += 1
+                if patience_counter >= args.patience:
+                    print(f"Early stopping at epoch {epoch} (no val_acc improvement for {args.patience} epochs)")
+                    break
+
         # 更新学习率退火
         scheduler.step()
+
+    # 恢复最佳模型
+    if best_model_state is not None:
+        model.load_state_dict(best_model_state)
+        print(f"Restored best model (val_acc={best_val_acc:.2%}, val_loss={best_val_loss:.4f})")
 
     os.makedirs('checkpoints', exist_ok=True)
 

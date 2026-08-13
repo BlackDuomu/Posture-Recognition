@@ -185,7 +185,7 @@ def main():
     parser.add_argument('--checkpoint',
                         default='/home/yezi/Desktop/Professions/BJUT/Posture-Recognition/checkpoints/tennis_multimodal_transformer.pth',
                         help='Path to model checkpoint')
-    parser.add_argument('--imu-csv', default='/home/yezi/Desktop/Professions/BJUT/Posture-Recognition/data_utils/datas/tests/20260702142802.csv', help='Path to raw IMU CSV (Optional)')
+    parser.add_argument('--imu-csv', default=None, help='Path to raw IMU CSV (Optional)')
     parser.add_argument('--cam-a', default=None, help='Path to CamA video (Optional)')
     parser.add_argument('--cam-b', default='/home/yezi/Desktop/Professions/BJUT/Posture-Recognition/data_utils/datas/tests/20260702142802.mp4', help='Path to CamB video (Optional)')
 
@@ -193,11 +193,31 @@ def main():
     parser.add_argument('--noise-floor', type=float, default=0.15, help="Absolute noise floor (0.0 - 1.0)")
     parser.add_argument('--relative-drop', type=float, default=0.60,
                         help="Relative drop depth (0.0 - 1.0) to trigger split")
-    # 开放集未知动作判定阈值
-    parser.add_argument('--conf-threshold', type=float, default=0.50,
-                        help='Confidence threshold to filter out unknown movements')
-    parser.add_argument('--output-dir', default='inference_output', help='Directory to save predicted video segments')
+    # 开放集未知动作判定阈值（按预测头独立设置）
+    parser.add_argument('--conf-threshold', type=float, default=None,
+                        help='[向后兼容] 全局置信度阈值；若指定则覆盖下面三个 head 的默认值')
+    parser.add_argument('--conf-threshold-major', type=float, default=0.50,
+                        help='大类(3类)置信度阈值')
+    parser.add_argument('--conf-threshold-action', type=float, default=0.50,
+                        help='小类(3类)置信度阈值')
+    parser.add_argument('--conf-threshold-quality', type=float, default=0.35,
+                        help='纠错(7类)置信度阈值，7类更难故默认更低')
+    # Fix 2: 温度缩放 — <1 锐化分布(更自信)，>1 软化分布
+    parser.add_argument('--temperature', type=float, default=1.0,
+                        help='Softmax 温度缩放系数，<1 锐化分布，>1 软化分布')
+    # Fix 3: 玩家元数据
+    parser.add_argument('--hand', type=int, default=0, help='0=右撇子, 1=左撇子')
+    parser.add_argument('--backhand', type=int, default=0, help='0=双手反手, 1=单手反手')
+    parser.add_argument('--ntrp', type=float, default=3.0, help='NTRP网球水平评分 1.0-7.0')
+    parser.add_argument('--output-dir', default='inference_output_v2_no_imu', help='Directory to save predicted video segments')
     args = parser.parse_args()
+
+    # 向后兼容：若指定 --conf-threshold，则覆盖三个 head 的默认值
+    if args.conf_threshold is not None:
+        args.conf_threshold_major = args.conf_threshold
+        args.conf_threshold_action = args.conf_threshold
+        args.conf_threshold_quality = args.conf_threshold
+
     os.makedirs(args.output_dir, exist_ok=True)
 
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
@@ -221,7 +241,22 @@ def main():
     model.load_state_dict(checkpoint['model_state_dict'])
     model.eval()
 
-    has_imu = args.imu_csv is not None
+    # Fix 4: 自动检测训练覆盖的类别，用于推理时屏蔽未训练类别
+    # checkpoint 的 class_id_to_code 形如 {0: "0_0_0", 1: "0_0_3", ...}，编码格式为 "major_action_quality"
+    trained_major_classes = set()
+    trained_action_classes = set()
+    trained_quality_classes = set()
+    if 'class_id_to_code' in checkpoint:
+        for code in checkpoint['class_id_to_code'].values():
+            parts = str(code).split('_')
+            if len(parts) >= 3:
+                trained_major_classes.add(int(parts[0]))
+                trained_action_classes.add(int(parts[1]))
+                trained_quality_classes.add(int(parts[2]))
+
+    print(f"训练覆盖 -> 大类: {sorted(trained_major_classes)} | 小类: {sorted(trained_action_classes)} | 纠错: {sorted(trained_quality_classes)}")
+
+    has_imu = args.imu_csv is not None and str(args.imu_csv).lower() not in ('', 'none', 'null')
     has_cam_a = args.cam_a is not None
     has_cam_b = args.cam_b is not None
     has_video = has_cam_a or has_cam_b
@@ -380,9 +415,9 @@ def main():
 
         # 模型前向推理
         with torch.no_grad():
-            hand_tensor = torch.tensor([0], dtype=torch.long).to(device)  # 1表示左撇子
-            backhand_tensor = torch.tensor([0], dtype=torch.long).to(device)  # 1表示单反
-            ntrp_tensor = torch.tensor([[4]], dtype=torch.float32).to(device)  # 2.5分
+            hand_tensor = torch.tensor([args.hand], dtype=torch.long).to(device)  # 0=右撇子, 1=左撇子
+            backhand_tensor = torch.tensor([args.backhand], dtype=torch.long).to(device)  # 0=双手反手, 1=单手反手
+            ntrp_tensor = torch.tensor([[args.ntrp]], dtype=torch.float32).to(device)  # NTRP 1.0-7.0
 
             outputs = model(
                 imu_tensor,
@@ -394,9 +429,33 @@ def main():
             )
 
             if hierarchical:
-                prob_major_2d = torch.softmax(outputs['major'], dim=1)
-                prob_action_2d = torch.softmax(outputs['action'], dim=1)
-                prob_quality_2d = torch.softmax(outputs['quality'], dim=1)
+                # Fix 2: 温度缩放 — <1 锐化分布(更自信)，>1 软化分布
+                prob_major_2d = torch.softmax(outputs['major'] / args.temperature, dim=1)
+                prob_action_2d = torch.softmax(outputs['action'] / args.temperature, dim=1)
+                prob_quality_2d = torch.softmax(outputs['quality'] / args.temperature, dim=1)
+
+                # Fix 4: 屏蔽未训练类别（基于 checkpoint 的 class_id_to_code 自动检测）
+                if trained_major_classes:
+                    mask_m = torch.ones_like(prob_major_2d)
+                    for c in range(prob_major_2d.shape[1]):
+                        if c not in trained_major_classes:
+                            mask_m[:, c] = 0.0
+                    prob_major_2d = prob_major_2d * mask_m
+                    prob_major_2d = prob_major_2d / (prob_major_2d.sum(dim=1, keepdim=True) + 1e-8)
+                if trained_action_classes:
+                    mask_a = torch.ones_like(prob_action_2d)
+                    for c in range(prob_action_2d.shape[1]):
+                        if c not in trained_action_classes:
+                            mask_a[:, c] = 0.0
+                    prob_action_2d = prob_action_2d * mask_a
+                    prob_action_2d = prob_action_2d / (prob_action_2d.sum(dim=1, keepdim=True) + 1e-8)
+                if trained_quality_classes:
+                    mask_q = torch.ones_like(prob_quality_2d)
+                    for c in range(prob_quality_2d.shape[1]):
+                        if c not in trained_quality_classes:
+                            mask_q[:, c] = 0.0
+                    prob_quality_2d = prob_quality_2d * mask_q
+                    prob_quality_2d = prob_quality_2d / (prob_quality_2d.sum(dim=1, keepdim=True) + 1e-8)
 
                 conf_major, idx_major = prob_major_2d.max(dim=1)
                 conf_action, idx_action = prob_action_2d.max(dim=1)
@@ -419,10 +478,33 @@ def main():
                     key=lambda x: x[1], reverse=True
                 )
 
-                # 提取置信度最高的结果用于终端快速打印和安全文件名生成
-                pred_major_str = major_dist[0][0] if major_dist[0][1] >= args.conf_threshold else "未知大类"
-                pred_action_str = action_dist[0][0] if action_dist[0][1] >= args.conf_threshold else "未知小类"
-                pred_quality_str = quality_dist[0][0] if quality_dist[0][1] >= args.conf_threshold else "未知姿态"
+                # Fix 1 + Fix 5: 按预测头独立阈值判定 + 层次一致性约束
+                # 大类与小类按索引对齐：major 0(正手)->action 0(正手上旋球),
+                #                       major 1(反手)->action 1(反手抽球),
+                #                       major 2(发球)->action 2(平击or侧旋发球)
+                if conf_major.item() >= args.conf_threshold_major:
+                    pred_major_str = major_dist[0][0]
+                    # 层次一致性：大类置信时，约束小类为对应子类
+                    idx_m = int(idx_major.item())
+                    if idx_m < prob_action_2d.shape[1]:
+                        action_mask = torch.zeros_like(prob_action_2d)
+                        action_mask[:, idx_m] = 1.0
+                        prob_action_2d = prob_action_2d * action_mask
+                        prob_action_2d = prob_action_2d / (prob_action_2d.sum(dim=1, keepdim=True) + 1e-8)
+                        conf_action, idx_action = prob_action_2d.max(dim=1)
+                        prob_action = prob_action_2d[0].cpu().numpy()
+                        action_dist = sorted(
+                            {action_map[i]: float(prob) for i, prob in enumerate(prob_action)}.items(),
+                            key=lambda x: x[1], reverse=True
+                        )
+                    pred_action_str = action_dist[0][0] if conf_action.item() >= args.conf_threshold_action else "未知小类"
+                else:
+                    # 大类不确定 -> 小类也无法确定
+                    pred_major_str = "未知大类"
+                    pred_action_str = "未知小类"
+
+                # 纠错判定（按 head 独立阈值，7类更难故阈值更低）
+                pred_quality_str = quality_dist[0][0] if conf_quality.item() >= args.conf_threshold_quality else "未知姿态"
 
                 print(f"🎬 片段 #{idx:02d} | 预测：{pred_major_str} -> {pred_action_str} | 最可能状态：{pred_quality_str}")
 
@@ -455,7 +537,7 @@ def main():
                         f"片段_{idx:02d}_"
                         f"大类_{pred_major_str}_小类_{pred_action_str}_"
                         f"状态_{pred_quality_str}_"
-                        f"置信度_大类{conf_major.item():.1f}_小类{conf_action.item():.1%}_纠错{conf_quality.item():.1%}.mp4"
+                        f"置信度_大类{conf_major.item():.1%}_小类{conf_action.item():.1%}_纠错{conf_quality.item():.1%}.mp4"
                     )
 
                     # 如果有 Cam A，导出 Cam A 的切片
@@ -471,7 +553,7 @@ def main():
                 probs = torch.softmax(outputs, dim=1)
                 conf, pred_class = probs.max(dim=1)
                 pred_class = int(pred_class.item())
-                if conf.item() < args.conf_threshold:
+                if conf.item() < args.conf_threshold_major:
                     pred_code = "未知动作/未知姿态"
                 else:
                     # 使用 Checkpoint 中保存的 code 映射

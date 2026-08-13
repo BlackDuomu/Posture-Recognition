@@ -108,7 +108,20 @@ class TennisMultimodalTransformer(nn.Module):
         pose_emb = self.pose_fusion(self.camera_dropout(camera_tokens))
 
         modality_tokens = torch.stack([meta_token.squeeze(1), imu_emb, pose_emb], dim=1)
-        fused = self.cross_modal_fusion(self.modality_dropout(modality_tokens))  # (B, 128)
+
+        # 构建模态存在掩码: True=存在, False=缺失
+        # meta 永远存在, IMU 按 imu_missing 判断, pose 永远存在（cam fusion 内部已处理缺失）
+        b = imu.size(0)
+        active_mask = torch.stack([
+            torch.ones(b, device=device),                    # meta 始终存在
+            (~imu_missing.squeeze(-1)).to(torch.float32),    # IMU 是否存在
+            torch.ones(b, device=device),                    # pose 始终存在
+        ], dim=1)  # (B, 3)
+
+        fused = self.cross_modal_fusion(
+            self.modality_dropout(modality_tokens),
+            active_mask=active_mask
+        )  # (B, 128)
 
         if self.hierarchical:
             major_logits = self.fc_major(fused)  # (B, 3)
