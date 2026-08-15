@@ -1,3 +1,4 @@
+import torch
 import torch.nn as nn
 
 
@@ -10,19 +11,24 @@ class CrossModalFusion(nn.Module):
         )
         self.encoder = nn.TransformerEncoder(layer, num_layers=num_layers)
         self.norm = nn.LayerNorm(embed_dim)
+        self.gate = nn.Linear(embed_dim, 1)
 
     def forward(self, tokens, active_mask=None):
         if active_mask is not None:
-            padding_mask = ~active_mask.bool()
-            fused = self.encoder(tokens, src_key_padding_mask=padding_mask)
-
-            mask_expanded = active_mask.unsqueeze(-1).to(fused.dtype)  # (B, M, 1)
-            sum_fused = (fused * mask_expanded).sum(dim=1)
-            denom = mask_expanded.sum(dim=1).clamp(min=1.0)
-            return self.norm(sum_fused / denom)
+            active_mask = active_mask.bool()
+            if not torch.all(active_mask.any(dim=1)):
+                raise ValueError("At least one fusion token must be active for every sample")
+            fused = self.encoder(tokens, src_key_padding_mask=~active_mask)
         else:
             fused = self.encoder(tokens)
-            return self.norm(fused.mean(dim=1))
+
+        gate_logits = self.gate(fused)
+        if active_mask is not None:
+            gate_logits = gate_logits.masked_fill(
+                ~active_mask.unsqueeze(-1), torch.finfo(gate_logits.dtype).min
+            )
+        gate_weights = torch.softmax(gate_logits, dim=1)
+        return self.norm((fused * gate_weights).sum(dim=1))
 
 
 CrossModalAttention = CrossModalFusion

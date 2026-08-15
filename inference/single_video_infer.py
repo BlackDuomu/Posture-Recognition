@@ -22,6 +22,7 @@ import torch
 
 from app.services.model_manager import ModelManager
 from data_utils.dataset_generator import (
+    compute_auto_alignment_offset,
     extract_imu,
     extract_pose,
     fallback_segments,
@@ -33,6 +34,8 @@ from data_utils.dataset_generator import (
 IMU_SHAPE = (100, 9)
 POSE_SHAPE = (50, 99)
 DEFAULT_CONFIDENCE_THRESHOLD = 0.50
+DEFAULT_QUALITY_CONFIDENCE_THRESHOLD = 0.35
+DEFAULT_TEMPERATURE = 1.0
 SUPPORTED_VIDEO_EXTENSIONS = frozenset({".mp4", ".mov", ".avi", ".mkv", ".m4v"})
 
 MAJOR_CLASS_CODES = {
@@ -243,7 +246,14 @@ class SingleVideoInferenceEngine:
         synthetic_imu: bool | None = None,
         noise_floor: float = 0.15,
         relative_drop: float = 0.60,
-        confidence_threshold: float = DEFAULT_CONFIDENCE_THRESHOLD,
+        confidence_threshold: float | None = None,
+        confidence_threshold_major: float = DEFAULT_CONFIDENCE_THRESHOLD,
+        confidence_threshold_action: float = DEFAULT_CONFIDENCE_THRESHOLD,
+        confidence_threshold_quality: float = DEFAULT_QUALITY_CONFIDENCE_THRESHOLD,
+        temperature: float = DEFAULT_TEMPERATURE,
+        dominant_hand: str = "RIGHT",
+        backhand_type: str = "DOUBLE",
+        ntrp: float = 3.0,
     ) -> dict[str, Any]:
         if model_manager is not None and model_manager is not self.model_manager:
             raise InferenceInputError("Inference engine received a different model manager")
@@ -258,6 +268,13 @@ class SingleVideoInferenceEngine:
             noise_floor=noise_floor,
             relative_drop=relative_drop,
             confidence_threshold=confidence_threshold,
+            confidence_threshold_major=confidence_threshold_major,
+            confidence_threshold_action=confidence_threshold_action,
+            confidence_threshold_quality=confidence_threshold_quality,
+            temperature=temperature,
+            dominant_hand=dominant_hand,
+            backhand_type=backhand_type,
+            ntrp=ntrp,
         )
 
 
@@ -272,17 +289,43 @@ def run_inference(
     synthetic_imu: bool | None = None,
     noise_floor: float = 0.15,
     relative_drop: float = 0.60,
-    confidence_threshold: float = DEFAULT_CONFIDENCE_THRESHOLD,
+    confidence_threshold: float | None = None,
+    confidence_threshold_major: float = DEFAULT_CONFIDENCE_THRESHOLD,
+    confidence_threshold_action: float = DEFAULT_CONFIDENCE_THRESHOLD,
+    confidence_threshold_quality: float = DEFAULT_QUALITY_CONFIDENCE_THRESHOLD,
+    temperature: float = DEFAULT_TEMPERATURE,
+    dominant_hand: str = "RIGHT",
+    backhand_type: str = "DOUBLE",
+    ntrp: float = 3.0,
 ) -> dict[str, Any]:
     """Run video-only, IMU-only, or single-video plus IMU inference."""
 
     del camera_direction  # Reserved API metadata; the model has no direction input.
     if video_path is None and imu_csv_path is None:
         raise InferenceInputError("At least one of video_path or imu_csv_path is required")
-    if not 0.0 <= confidence_threshold <= 1.0:
-        raise InferenceInputError("confidence_threshold must be between 0 and 1")
+    if confidence_threshold is not None:
+        confidence_threshold_major = confidence_threshold
+        confidence_threshold_action = confidence_threshold
+        confidence_threshold_quality = confidence_threshold
+    thresholds = (
+        confidence_threshold_major,
+        confidence_threshold_action,
+        confidence_threshold_quality,
+    )
+    if any(not 0.0 <= value <= 1.0 for value in thresholds):
+        raise InferenceInputError("confidence thresholds must be between 0 and 1")
+    if temperature <= 0.0:
+        raise InferenceInputError("temperature must be greater than zero")
     if not 0.0 <= noise_floor <= 1.0 or not 0.0 <= relative_drop <= 1.0:
         raise InferenceInputError("Segmentation thresholds must be between 0 and 1")
+    normalized_hand = dominant_hand.strip().upper()
+    normalized_backhand = backhand_type.strip().upper()
+    if normalized_hand not in {"RIGHT", "LEFT"}:
+        raise InferenceInputError("dominant_hand must be RIGHT or LEFT")
+    if normalized_backhand not in {"DOUBLE", "SINGLE"}:
+        raise InferenceInputError("backhand_type must be DOUBLE or SINGLE")
+    if not 1.0 <= ntrp <= 7.0 or abs(ntrp * 2 - round(ntrp * 2)) > 1e-6:
+        raise InferenceInputError("ntrp must be between 1.0 and 7.0 in 0.5 increments")
 
     # Accessing these properties deliberately does not auto-load the model.
     # FastAPI lifespan owns the one-time load operation.
@@ -320,13 +363,14 @@ def run_inference(
         pose_a: np.ndarray | None = None
         energy_a: np.ndarray | None = None
         imu_values: np.ndarray | None = None
+        imu_energy: np.ndarray | None = None
         imu_segments: list[tuple[int, int]] = []
         synthetic_detected = False
 
         if has_imu:
             _validate_imu_csv(imu_csv)
             synthetic_detected = detect_synthetic_imu(imu_csv)
-            imu_values, _, imu_info = extract_imu(imu_csv)
+            imu_values, imu_energy, imu_info = extract_imu(imu_csv)
             if len(imu_values) == 0:
                 raise InferenceInputError(
                     "IMU CSV contains no data rows", error_code="IMU_DATA_EMPTY"
@@ -372,13 +416,25 @@ def run_inference(
             )
 
         final_segments: list[tuple[int, int, int, int]] = []
+        alignment_scale, alignment_offset = 1.0, 0.0
+        if has_imu and has_video:
+            assert energy_a is not None and imu_energy is not None
+            alignment_scale, alignment_offset = compute_auto_alignment_offset(
+                imu_energy, energy_a, fps
+            )
         if has_imu:
             assert imu_values is not None
             for imu_start, imu_end in imu_segments:
                 if has_video:
                     assert pose_a is not None
-                    start_ratio = imu_start / max(len(imu_values), 1)
-                    end_ratio = imu_end / max(len(imu_values), 1)
+                    start_ratio = alignment_scale * (
+                        imu_start / max(len(imu_values), 1)
+                    ) + alignment_offset
+                    end_ratio = alignment_scale * (
+                        imu_end / max(len(imu_values), 1)
+                    ) + alignment_offset
+                    start_ratio = min(1.0, max(0.0, start_ratio))
+                    end_ratio = min(1.0, max(0.0, end_ratio))
                     video_start = int(start_ratio * len(pose_a))
                     video_end = int(
                         max(start_ratio * len(pose_a) + 1, end_ratio * len(pose_a))
@@ -426,14 +482,46 @@ def run_inference(
             _cuda_synchronize(device)
             forward_started = time.perf_counter()
             with torch.inference_mode():
-                outputs = model(
-                    tensors["imu"], tensors["pose_cam_a"], tensors["pose_cam_b"]
-                )
+                metadata = {
+                    "hand_idx": torch.tensor(
+                        [1 if normalized_hand == "LEFT" else 0],
+                        dtype=torch.long,
+                        device=device,
+                    ),
+                    "backhand_idx": torch.tensor(
+                        [1 if normalized_backhand == "SINGLE" else 0],
+                        dtype=torch.long,
+                        device=device,
+                    ),
+                    "ntrp_val": torch.tensor(
+                        [[ntrp]], dtype=torch.float32, device=device
+                    ),
+                }
+                try:
+                    outputs = model(
+                        tensors["imu"],
+                        tensors["pose_cam_a"],
+                        tensors["pose_cam_b"],
+                        **metadata,
+                    )
+                except TypeError as exc:
+                    if "unexpected keyword argument" not in str(exc):
+                        raise
+                    outputs = model(
+                        tensors["imu"], tensors["pose_cam_a"], tensors["pose_cam_b"]
+                    )
             _cuda_synchronize(device)
             forward_ms += _elapsed_ms(forward_started)
 
             classification = _serialize_hierarchical_prediction(
-                outputs, confidence_threshold
+                outputs,
+                confidence_threshold_major=confidence_threshold_major,
+                confidence_threshold_action=confidence_threshold_action,
+                confidence_threshold_quality=confidence_threshold_quality,
+                temperature=temperature,
+                class_id_to_code=getattr(model_manager, "checkpoint_metadata", {}).get(
+                    "class_id_to_code"
+                ),
             )
             if has_video:
                 start_ms = max(0, round(video_start / fps * 1000))
@@ -657,14 +745,31 @@ def _validate_imu_csv(csv_path: Path | None) -> None:
 
 def _serialize_hierarchical_prediction(
     outputs: Any,
-    confidence_threshold: float,
+    *,
+    confidence_threshold_major: float,
+    confidence_threshold_action: float,
+    confidence_threshold_quality: float,
+    temperature: float,
+    class_id_to_code: Mapping[Any, Any] | None = None,
 ) -> dict[str, Any]:
     if not isinstance(outputs, Mapping) or not {"major", "action", "quality"}.issubset(outputs):
         raise InferenceExecutionError(
             "Model did not return hierarchical major/action/quality logits",
             error_code="MODEL_OUTPUT_INVALID",
         )
-    probabilities: dict[str, tuple[float, int]] = {}
+    trained: dict[str, set[int]] = {"major": set(), "action": set(), "quality": set()}
+    if isinstance(class_id_to_code, Mapping):
+        for code in class_id_to_code.values():
+            parts = str(code).split("_")
+            if len(parts) >= 3:
+                try:
+                    trained["major"].add(int(parts[0]))
+                    trained["action"].add(int(parts[1]))
+                    trained["quality"].add(int(parts[2]))
+                except ValueError:
+                    continue
+
+    probabilities: dict[str, tuple[float, int, torch.Tensor]] = {}
     for key in ("major", "action", "quality"):
         logits = outputs[key]
         if not isinstance(logits, torch.Tensor) or logits.ndim != 2 or logits.shape[0] != 1:
@@ -672,27 +777,42 @@ def _serialize_hierarchical_prediction(
                 f"Model output '{key}' has an invalid shape",
                 error_code="MODEL_OUTPUT_INVALID",
             )
-        probability = torch.softmax(logits, dim=1)
+        calibrated_logits = logits / temperature
+        if trained[key]:
+            active = torch.tensor(
+                [index in trained[key] for index in range(logits.shape[1])],
+                dtype=torch.bool,
+                device=logits.device,
+            )
+            calibrated_logits = calibrated_logits.masked_fill(~active.unsqueeze(0), float("-inf"))
+        probability = torch.softmax(calibrated_logits, dim=1)
         confidence, class_index = probability.max(dim=1)
-        probabilities[key] = (float(confidence.item()), int(class_index.item()))
+        probabilities[key] = (
+            float(confidence.item()), int(class_index.item()), probability
+        )
 
-    major_conf, major_idx = probabilities["major"]
-    action_conf, action_idx = probabilities["action"]
-    issue_conf, issue_idx = probabilities["quality"]
+    major_conf, major_idx, _ = probabilities["major"]
+    action_conf, action_idx, action_probs = probabilities["action"]
+    issue_conf, issue_idx, _ = probabilities["quality"]
+    major_known = major_conf >= confidence_threshold_major
+    if major_known and major_idx < action_probs.shape[1]:
+        action_idx = major_idx
+        action_conf = float(action_probs[0, action_idx].item())
+    action_known = major_known and action_conf >= confidence_threshold_action
     return {
         "action": (
             MAJOR_CLASS_CODES.get(major_idx, "UNKNOWN")
-            if major_conf >= confidence_threshold
+            if major_known
             else "UNKNOWN"
         ),
         "subAction": (
             SUB_ACTION_CLASS_CODES.get(action_idx, "UNKNOWN")
-            if action_conf >= confidence_threshold
+            if action_known
             else "UNKNOWN"
         ),
         "issue": (
             ISSUE_CLASS_CODES.get(issue_idx, "UNKNOWN")
-            if issue_conf >= confidence_threshold
+            if issue_conf >= confidence_threshold_quality
             else "UNKNOWN"
         ),
         "confidence": {

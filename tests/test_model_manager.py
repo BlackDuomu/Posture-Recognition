@@ -13,6 +13,27 @@ from app.services.model_manager import (
 )
 
 
+def test_bundled_v3_checkpoint_strictly_loads_and_handles_missing_modalities() -> None:
+    checkpoint = Path(__file__).resolve().parents[1] / "checkpoints" / "tennis_multimodal_transformer.pth"
+    manager = ModelManager(checkpoint, device="cpu")
+    model = manager.load()
+
+    assert manager.model_version == "tennis-0.3-9ac948c"
+    assert "cross_modal_fusion.gate.weight" in model.state_dict()
+    model.eval()
+    with torch.inference_mode():
+        outputs = model(
+            torch.zeros(1, 100, 9),
+            torch.zeros(1, 50, 99),
+            torch.zeros(1, 50, 99),
+            hand_idx=torch.zeros(1, dtype=torch.long),
+            backhand_idx=torch.zeros(1, dtype=torch.long),
+            ntrp_val=torch.tensor([[3.0]]),
+        )
+    assert set(outputs) == {"major", "action", "quality"}
+    assert all(torch.isfinite(value).all() for value in outputs.values())
+
+
 class FakeTorchModel:
     def __init__(self) -> None:
         self.loaded_state: Any = None
@@ -147,7 +168,7 @@ def test_model_info_uses_stable_public_contract(
     manager.load()
 
     info = manager.info
-    assert info["modelVersion"] == "tennis-0.1"
+    assert info["modelVersion"] == "tennis-0.3-9ac948c"
     assert info["supportedInputModes"] == ["VIDEO_ONLY", "IMU_ONLY", "VIDEO_WITH_IMU"]
     assert info["actionClasses"] == ["FOREHAND", "BACKHAND", "SERVE"]
     assert info["subActionClasses"] == [

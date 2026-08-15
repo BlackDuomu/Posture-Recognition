@@ -77,7 +77,9 @@ class Settings:
     allow_cpu_fallback: bool = field(
         default_factory=lambda: _env_bool("MODEL_ALLOW_CPU_FALLBACK", False, "ALLOW_CPU_FALLBACK")
     )
-    model_version: str = field(default_factory=lambda: os.getenv("MODEL_VERSION", "tennis-0.1"))
+    model_version: str = field(
+        default_factory=lambda: os.getenv("MODEL_VERSION", "tennis-0.3-9ac948c")
+    )
     allowed_video_extensions: tuple[str, ...] = (".mp4", ".mov", ".avi", ".mkv")
 
     def __post_init__(self) -> None:

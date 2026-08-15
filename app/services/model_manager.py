@@ -13,7 +13,7 @@ import torch
 from models.model import TennisMultimodalTransformer
 
 
-DEFAULT_MODEL_VERSION = "tennis-0.1"
+DEFAULT_MODEL_VERSION = "tennis-0.3-9ac948c"
 
 
 class ModelManagerError(RuntimeError):
@@ -146,6 +146,9 @@ class ModelManager:
 
     @staticmethod
     def _build_model(checkpoint: Mapping[str, Any]) -> TennisMultimodalTransformer:
+        state_dict = checkpoint.get("model_state_dict")
+        if isinstance(state_dict, Mapping):
+            ModelManager._validate_checkpoint_architecture(state_dict)
         hierarchical = bool(checkpoint.get("hierarchical", True))
         if hierarchical:
             return TennisMultimodalTransformer(
@@ -158,6 +161,36 @@ class ModelManager:
             hierarchical=False,
             num_classes=int(checkpoint.get("num_classes", 5)),
         )
+
+    @staticmethod
+    def _validate_checkpoint_architecture(state_dict: Mapping[str, Any]) -> None:
+        required = {
+            "imu_encoder.input_norm.weight",
+            "pose_encoder_cam_a.proj.weight",
+            "hand_embed.weight",
+            "backhand_embed.weight",
+            "ntrp_proj.weight",
+            "meta_fusion.0.weight",
+            "fc_major.2.weight",
+            "fc_action.2.weight",
+            "fc_quality.2.weight",
+            "pose_fusion.gate.weight",
+            "cross_modal_fusion.gate.weight",
+        }
+        missing = sorted(required.difference(state_dict))
+        pose_weight = state_dict.get("pose_encoder_cam_a.proj.weight")
+        pose_input_dim = (
+            int(pose_weight.shape[1])
+            if pose_weight is not None and hasattr(pose_weight, "shape") and len(pose_weight.shape) == 2
+            else None
+        )
+        if missing or pose_input_dim != 36:
+            detail = f"missing keys: {', '.join(missing)}" if missing else ""
+            if pose_input_dim != 36:
+                detail = f"{detail}; pose projection input: {pose_input_dim}".strip("; ")
+            raise ModelCheckpointError(
+                f"Checkpoint is not compatible with architecture 9ac948c ({detail})"
+            )
 
     def load(self) -> TennisMultimodalTransformer:
         """Return the shared model, loading it only on the first call."""
@@ -261,6 +294,7 @@ class ModelManager:
             "modelLoaded": self.is_loaded,
             "cudaAvailable": self.cuda_available,
             "gpuName": self.gpu_name,
+            "checkpointCommit": "9ac948c",
         }
 
     @staticmethod

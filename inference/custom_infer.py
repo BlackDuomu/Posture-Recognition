@@ -55,10 +55,20 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=_environment_bool("MODEL_ALLOW_CPU_FALLBACK", False),
     )
-    parser.add_argument("--model-version", default=os.getenv("MODEL_VERSION", "tennis-0.1"))
+    parser.add_argument(
+        "--model-version",
+        default=os.getenv("MODEL_VERSION", "tennis-0.3-9ac948c"),
+    )
+    parser.add_argument("--dominant-hand", choices=("RIGHT", "LEFT"), default="RIGHT")
+    parser.add_argument("--backhand-type", choices=("DOUBLE", "SINGLE"), default="DOUBLE")
+    parser.add_argument("--ntrp", type=float, default=3.0)
     parser.add_argument("--noise-floor", type=float, default=0.15)
     parser.add_argument("--relative-drop", type=float, default=0.60)
-    parser.add_argument("--conf-threshold", type=float, default=0.50)
+    parser.add_argument("--conf-threshold", type=float, default=None)
+    parser.add_argument("--conf-threshold-major", type=float, default=0.50)
+    parser.add_argument("--conf-threshold-action", type=float, default=0.50)
+    parser.add_argument("--conf-threshold-quality", type=float, default=0.35)
+    parser.add_argument("--temperature", type=float, default=1.0)
     return parser
 
 
@@ -88,6 +98,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             noise_floor=args.noise_floor,
             relative_drop=args.relative_drop,
             confidence_threshold=args.conf_threshold,
+            confidence_threshold_major=args.conf_threshold_major,
+            confidence_threshold_action=args.conf_threshold_action,
+            confidence_threshold_quality=args.conf_threshold_quality,
+            temperature=args.temperature,
+            dominant_hand=args.dominant_hand,
+            backhand_type=args.backhand_type,
+            ntrp=args.ntrp,
         )
         result["timing"]["modelLoadMs"] = manager.load_ms
         result["processingTimeMs"] += manager.load_ms

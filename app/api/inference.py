@@ -31,6 +31,9 @@ async def infer_video(
     imuCsv: UploadFile | None = File(default=None),
     cameraDirection: str | None = Form(default=None),
     requestId: str | None = Form(default=None),
+    dominantHand: str | None = Form(default=None),
+    backhandType: str | None = Form(default=None),
+    ntrp: float | None = Form(default=None),
 ) -> InferenceResponse:
     try:
         result = await request.app.state.inference_service.infer_upload(
@@ -38,6 +41,9 @@ async def infer_video(
             imu_csv=imuCsv,
             camera_direction=cameraDirection,
             request_id=requestId,
+            dominant_hand=dominantHand,
+            backhand_type=backhandType,
+            ntrp=ntrp,
         )
         return InferenceResponse(**result)
     except ServiceError:

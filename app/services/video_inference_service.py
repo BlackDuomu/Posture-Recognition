@@ -52,8 +52,18 @@ class VideoInferenceService:
         imu_csv: UploadFile | None = None,
         camera_direction: str | None = None,
         request_id: str | None = None,
+        dominant_hand: str | None = None,
+        backhand_type: str | None = None,
+        ntrp: float | None = None,
     ) -> dict[str, Any]:
         response_request_id = self._normalize_request_id(request_id)
+        normalized_hand = self._normalize_choice(
+            dominant_hand, "dominantHand", {"RIGHT", "LEFT"}, "RIGHT"
+        )
+        normalized_backhand = self._normalize_choice(
+            backhand_type, "backhandType", {"DOUBLE", "SINGLE"}, "DOUBLE"
+        )
+        normalized_ntrp = self._normalize_ntrp(ntrp)
         output_root = self.settings.output_dir.resolve()
         output_root.mkdir(parents=True, exist_ok=True)
         request_dir = self._create_request_directory(output_root)
@@ -87,6 +97,9 @@ class VideoInferenceService:
                         response_request_id,
                         camera_direction,
                         synthetic_imu,
+                        normalized_hand,
+                        normalized_backhand,
+                        normalized_ntrp,
                     )
                 except Exception as exc:
                     raise self._translate_inference_error(exc, response_request_id) from exc
@@ -123,6 +136,9 @@ class VideoInferenceService:
         request_id: str,
         camera_direction: str | None,
         synthetic_imu: bool,
+        dominant_hand: str,
+        backhand_type: str,
+        ntrp: float,
     ) -> Any:
         if self.engine is not None:
             method = getattr(self.engine, "run_inference", None) or getattr(self.engine, "infer", None)
@@ -138,6 +154,9 @@ class VideoInferenceService:
                 request_id=request_id,
                 camera_direction=camera_direction,
                 synthetic_imu=synthetic_imu,
+                dominant_hand=dominant_hand,
+                backhand_type=backhand_type,
+                ntrp=ntrp,
             )
 
         # Imported lazily so importing the web app never loads model code or weights.
@@ -153,6 +172,9 @@ class VideoInferenceService:
                 request_id=request_id,
                 camera_direction=camera_direction,
                 synthetic_imu=synthetic_imu,
+                dominant_hand=dominant_hand,
+                backhand_type=backhand_type,
+                ntrp=ntrp,
             )
         return single_video_infer.infer_single_video(
             self.manager,
@@ -162,7 +184,37 @@ class VideoInferenceService:
             request_id=request_id,
             camera_direction=camera_direction,
             synthetic_imu=synthetic_imu,
+            dominant_hand=dominant_hand,
+            backhand_type=backhand_type,
+            ntrp=ntrp,
         )
+
+    @staticmethod
+    def _normalize_choice(
+        value: str | None,
+        field_name: str,
+        allowed: set[str],
+        default: str,
+    ) -> str:
+        normalized = default if value is None or not value.strip() else value.strip().upper()
+        if normalized not in allowed:
+            raise ServiceError(
+                "INVALID_PLAYER_PROFILE",
+                f"{field_name} must be one of {', '.join(sorted(allowed))}",
+                400,
+            )
+        return normalized
+
+    @staticmethod
+    def _normalize_ntrp(value: float | None) -> float:
+        normalized = 3.0 if value is None else float(value)
+        if not 1.0 <= normalized <= 7.0 or abs(normalized * 2 - round(normalized * 2)) > 1e-6:
+            raise ServiceError(
+                "INVALID_PLAYER_PROFILE",
+                "ntrp must be between 1.0 and 7.0 in 0.5 increments",
+                400,
+            )
+        return normalized
 
     async def _save_limited_upload(self, upload: UploadFile, destination: Path, limit: int) -> bytes:
         total = 0

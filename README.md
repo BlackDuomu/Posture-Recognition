@@ -17,8 +17,9 @@ also exposes the same inference path as an internal FastAPI service.
 - `IMU_ONLY`: code-path test, zero Pose A and Pose B; not exposed by the video
   upload endpoint.
 - `VIDEO_WITH_IMU`: one real video plus an IMU CSV and zero Pose B.
-- Two-camera inference, training, fine-tuning, ONNX, TensorRT, `torch.compile`,
-  and server deployment are intentionally out of scope.
+- Two-camera inference, fine-tuning, ONNX, TensorRT, and `torch.compile` are
+  not part of the online inference path. Production deployment uses one Uvicorn
+  worker because GPU inference is serialized in-process.
 
 The checkpoint contract is fixed:
 
@@ -137,6 +138,7 @@ Configuration is read from environment variables:
 | `MODEL_DEVICE` | `cuda` | Required inference device |
 | `MODEL_MAX_UPLOAD_MB` | `100` | Upload limit |
 | `MODEL_ALLOW_CPU_FALLBACK` | `false` | Explicit opt-in only |
+| `MODEL_VERSION` | `tennis-0.3-9ac948c` | Version returned by health and inference responses |
 
 Start one Uvicorn worker:
 
@@ -164,8 +166,14 @@ Upload a video with PowerShell/curl:
 ```powershell
 curl.exe -X POST "http://127.0.0.1:8000/api/v1/inference/video" `
   -F "video=@data/videos/video_1.mp4" `
-  -F "cameraDirection=REAR"
+  -F "cameraDirection=REAR" `
+  -F "dominantHand=RIGHT" `
+  -F "backhandType=DOUBLE" `
+  -F "ntrp=3.0"
 ```
+
+The three player-profile fields are optional for backward compatibility and
+default to `RIGHT`, `DOUBLE`, and `3.0`.
 
 Upload a video with the synthetic integration fixture:
 

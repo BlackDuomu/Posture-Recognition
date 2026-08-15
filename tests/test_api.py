@@ -103,6 +103,56 @@ def test_single_video_request_uses_real_upload_validation_and_stable_json(
     assert len(fake_engine.calls) == 1
 
 
+def test_profile_metadata_is_forwarded_and_defaults_remain_compatible(
+    test_settings: Settings,
+    fake_manager: Any,
+    fake_engine: Any,
+    real_video: Path,
+) -> None:
+    app = _build_app(test_settings, fake_manager, fake_engine)
+
+    with TestClient(app) as client:
+        custom = client.post(
+            "/api/v1/inference/video",
+            files={"video": ("video_1.mp4", real_video.read_bytes(), "video/mp4")},
+            data={
+                "dominantHand": "LEFT",
+                "backhandType": "SINGLE",
+                "ntrp": "4.5",
+            },
+        )
+        defaulted = _post_video(client, real_video, request_id="legacy-client")
+
+    assert custom.status_code == 200
+    assert fake_engine.calls[0]["dominant_hand"] == "LEFT"
+    assert fake_engine.calls[0]["backhand_type"] == "SINGLE"
+    assert fake_engine.calls[0]["ntrp"] == 4.5
+    assert defaulted.status_code == 200
+    assert fake_engine.calls[1]["dominant_hand"] == "RIGHT"
+    assert fake_engine.calls[1]["backhand_type"] == "DOUBLE"
+    assert fake_engine.calls[1]["ntrp"] == 3.0
+
+
+def test_invalid_profile_metadata_is_rejected_before_inference(
+    test_settings: Settings,
+    fake_manager: Any,
+    fake_engine: Any,
+    real_video: Path,
+) -> None:
+    app = _build_app(test_settings, fake_manager, fake_engine)
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/v1/inference/video",
+            files={"video": ("video_1.mp4", real_video.read_bytes(), "video/mp4")},
+            data={"dominantHand": "AMBIDEXTROUS", "ntrp": "4.2"},
+        )
+
+    assert response.status_code == 400
+    assert response.json()["errorCode"] == "INVALID_PLAYER_PROFILE"
+    assert fake_engine.calls == []
+
+
 def test_video_with_synthetic_imu_is_explicitly_marked(
     test_settings: Settings,
     fake_manager: Any,
