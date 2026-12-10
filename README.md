@@ -1,8 +1,24 @@
-**Posture-Recognition**  
-AI-powered posture correction system using video skeleton recognition and wearable IMU sensors. Combines Pose Transformer & IMU Transformer models with a cross-modal attention mechanism for enhanced motion analysis accuracy. Provides real-time feedback for dynamic activities, ensuring efficient movement and injury prevention.  
-**接口** **相关** **文件** **说明**  
-dataset_generator.py: 视频、IMU数据分割等工具函数实现  
-custom_infer.py: 自定义输入视频或IMU数据的推理脚本  
-verify_segmentation.py: 检测视频或IMU数据切割情况的脚本  
-（上面这些文件里的路径大多是绝对路径）  
-   
+# Posture Recognition
+
+This research prototype combines video pose landmarks and wearable IMU sequences to classify sports movements. Separate temporal encoders learn from pose and IMU data, and cross-modal attention fuses their representations.
+
+## Stack and layout
+
+- Python 3.10 and PyTorch for modeling and training.
+- `data_utils/` for preprocessing and segmentation.
+- `training/train.py` and `config/` for training and configuration.
+- `inference/` for prediction and input/output processing.
+
+## Run locally
+
+1. Create a Python 3.10 environment and install a PyTorch build for your operating system and compute device. The repository’s `requirements.txt` records a Linux Conda environment and includes pip-installed packages. Use it as an environment reference.
+2. Prepare paired video and IMU inputs and set input and checkpoint paths for the files on your machine.
+3. Review `config/training_config.yaml` and `training/train.py` for the training entry point. Use `inference/custom_infer.py` for custom input and `verify_segmentation.py` to inspect segmentation.
+
+## Outcome and contribution
+
+The team built the preprocessing, training, and inference pipeline. Hanyao Zhang led the broader project, contributed to the multimodal model design, and built the wearable data flow. See the [MySport wearable app](https://github.com/BlackDuomu/MySport).
+
+## Portfolio
+
+[Project case study](https://blackduomu.github.io/portfolio/projects/mysport/)
