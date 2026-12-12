@@ -21,4 +21,4 @@ The team built the preprocessing, training, and inference pipeline. Hanyao Zhang
 
 ## Portfolio
 
-[Project case study](https://blackduomu.github.io/portfolio/projects/mysport/)
+[Project case study](https://blackduomu.com/projects/mysport/)
